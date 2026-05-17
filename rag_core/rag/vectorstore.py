@@ -72,13 +72,19 @@ class VectorStore:
         documents: list[str],
         metadatas: list[dict] | None = None,
     ) -> None:
-        """Add or upsert documents into the vector store."""
+        """Add or upsert documents into the vector store.
+
+        Security: metadatas default to None (not empty dicts) because ChromaDB
+        rejects empty metadata dicts in current versions.
+        """
         embeddings = self._embedding.embed_texts(documents)
+        # Use None for missing metadata — ChromaDB rejects empty dicts
+        effective_metadatas = metadatas if metadatas else None
         self._collection.upsert(
             ids=ids,
             documents=documents,
             embeddings=embeddings,
-            metadatas=metadatas or [{}] * len(ids),
+            metadatas=effective_metadatas,
         )
         logger.info("Upserted %d documents into vector store.", len(ids))
 
@@ -223,16 +229,48 @@ class VectorStore:
         }
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
+    # Maximum number of documents that can be imported in a single call.
+    # Security: prevents unbounded memory exhaustion from malicious/corrupt backups.
+    _MAX_IMPORT_DOCS = 1_000_000
+
     def import_from_json(self, json_str: str) -> int:
         """Restore collection data from a JSON string produced by :meth:`export_to_json`.
 
         Returns the number of documents imported. Existing documents with
         the same IDs are overwritten (upsert semantics).
+
+        Security: validates schema and document count before processing to
+        prevent memory exhaustion from crafted payloads.
         """
         data = json.loads(json_str)
-        ids = data.get("ids", [])
+
+        # Security: validate that the expected keys are present
+        required_keys = {"ids", "embeddings", "documents", "metadatas"}
+        if not isinstance(data, dict) or not required_keys.issubset(data.keys()):
+            raise ValueError(
+                f"Invalid vectorstore JSON: expected keys {required_keys}, "
+                f"got {set(data.keys()) if isinstance(data, dict) else type(data)}"
+            )
+
+        ids = data["ids"]
         if not ids:
             return 0
+
+        # Security: prevent unbounded memory allocation from large imports
+        if len(ids) > self._MAX_IMPORT_DOCS:
+            raise ValueError(
+                f"Import rejected: {len(ids):,} documents exceeds the "
+                f"maximum of {self._MAX_IMPORT_DOCS:,}"
+            )
+
+        # Security: all arrays must have the same length
+        for key in ("embeddings", "documents", "metadatas"):
+            if len(data[key]) != len(ids):
+                raise ValueError(
+                    f"Import data mismatch: 'ids' has {len(ids)} entries but "
+                    f"'{key}' has {len(data[key])}"
+                )
+
         batch_size = 100
         for i in range(0, len(ids), batch_size):
             end = min(i + batch_size, len(ids))

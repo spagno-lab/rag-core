@@ -22,16 +22,23 @@ _HMAC_CALLBACK_TTL = 300  # 5 minutes
 
 _SAFE_FILENAME_RE = re.compile(r"[^\w\s\-]", re.UNICODE)
 
+# Maximum allowed length for free-text inputs fed to LLMs or stored
+_MAX_QUERY_LEN = 4000
+_MAX_DOCUMENT_LEN = 100_000  # 100 KB per document
+
 
 def sanitize_filename(name: str, max_len: int = 50) -> str:
     """Sanitize a user-provided name for use as a filename.
 
     - Strips path separators and traversal sequences
+    - Strips control characters (including newlines, null bytes)
     - Keeps Unicode letters, digits, hyphens, underscores
     - Converts spaces to hyphens
     - Lowercases and truncates
     """
     name = unicodedata.normalize("NFC", name)
+    # Security: strip control characters before any other processing
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name)
     name = os.path.basename(name)
     name = name.replace("..", "").replace("/", "").replace("\\", "")
     name = name.lower().strip().replace(" ", "-")
@@ -43,11 +50,15 @@ def sanitize_filename(name: str, max_len: int = 50) -> str:
 
 
 def sanitize_category(category: str) -> str:
-    """Sanitize a category name (ASCII alphanumeric + hyphens only)."""
+    """Sanitize a category name (ASCII alphanumeric + hyphens only).
+
+    Security: allows only [a-z0-9-] to prevent injection in paths/keys.
+    """
     cat = category.lower().strip()
     cat = os.path.basename(cat)
     cat = cat.replace("..", "").replace("/", "").replace("\\", "")
-    cat = re.sub(r"[^a-z0-9\\-]", "", cat)
+    # Security: explicit allowlist — no backslash escape needed here
+    cat = re.sub(r"[^a-z0-9-]", "", cat)
     if not cat:
         cat = "general"
     return cat
@@ -131,8 +142,12 @@ def sanitize_s3_key(key: str) -> str:
 
 
 def sign_callback(data: str, secret: str) -> str:
-    """Create an HMAC signature for callback data."""
-    return hmac.new(secret.encode(), data.encode(), hashlib.sha256).hexdigest()[:12]
+    """Create an HMAC-SHA256 signature for callback data.
+
+    Security: returns the full 64-char hex digest (256 bits) — no truncation.
+    Truncating reduces the brute-force search space and should be avoided.
+    """
+    return hmac.new(secret.encode(), data.encode(), hashlib.sha256).hexdigest()
 
 
 def make_signed_callback(
@@ -151,6 +166,11 @@ def verify_signed_callback(
     """Verify a signed callback_data.
 
     Returns (valid, payload, original_user_id).
+
+    Security notes:
+    - Uses ``hmac.compare_digest`` to avoid timing attacks.
+    - Validates timestamp bucket to prevent replay attacks.
+    - All comparisons are done in constant time regardless of match.
     """
     parts = callback_data.split(":")
     if len(parts) < 5 or parts[0] != prefix:
@@ -163,14 +183,17 @@ def verify_signed_callback(
     except ValueError:
         return False, "", 0
 
-    sig = parts[4]
+    # The signature may contain colons (full hex digest doesn't, but be safe)
+    sig = ":".join(parts[4:])
     sign_data = f"{prefix}:{payload}:{user_id}:{ts_bucket}"
     expected_sig = sign_callback(sign_data, secret)
 
     current_bucket = int(time.time() // _HMAC_CALLBACK_TTL)
     if abs(current_bucket - ts_bucket) > 1:
+        # Reject replayed callbacks outside the validity window
         return False, "", 0
 
+    # Security: constant-time comparison to prevent timing oracle attacks
     if hmac.compare_digest(sig, expected_sig):
         return True, payload, user_id
     return False, "", 0
@@ -209,9 +232,21 @@ class RateLimiter:
         if now - self._last_cleanup < self._cleanup_interval:
             return
         self._last_cleanup = now
+        # Security: bounded memory — evict buckets with no recent activity
         stale = [
             k for k, ts in self._buckets.items()
             if not ts or (now - max(ts)) > self._cleanup_interval
         ]
         for k in stale:
             del self._buckets[k]
+
+
+def truncate_input(text: str, max_len: int = _MAX_QUERY_LEN) -> str:
+    """Truncate free-text input to a safe maximum length.
+
+    Security: prevents unbounded memory usage and excessively large LLM prompts
+    that could be used for resource exhaustion or prompt injection via padding.
+    """
+    if not isinstance(text, str):
+        raise TypeError(f"Expected str, got {type(text).__name__}")
+    return text[:max_len]

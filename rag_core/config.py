@@ -58,10 +58,23 @@ class BaseAppSettings(BaseSettings):
 
     @property
     def admin_ids(self) -> set[int]:
-        """Parse admin user IDs from comma-separated string."""
+        """Parse admin user IDs from comma-separated string.
+
+        Security: silently skips malformed entries (non-integer values)
+        rather than raising an exception, to avoid crashing on bad config.
+        """
         if not self.admin_user_ids.strip():
             return set()
-        return {int(x.strip()) for x in self.admin_user_ids.split(",") if x.strip()}
+        ids: set[int] = set()
+        for token in self.admin_user_ids.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            try:
+                ids.add(int(token))
+            except ValueError:
+                pass  # Security: ignore malformed entries rather than crashing
+        return ids
 
     @property
     def s3_enabled(self) -> bool:

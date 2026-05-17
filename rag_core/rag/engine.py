@@ -9,6 +9,11 @@ from typing import Any
 
 from rag_core.llm.base import LLMProvider
 from rag_core.rag.vectorstore import VectorStore
+from rag_core.security import truncate_input
+
+# Bounds for query inputs
+_MAX_USER_MESSAGE_LEN = 4000
+_MAX_HISTORY_MESSAGES = 20
 
 logger = logging.getLogger(__name__)
 
@@ -25,13 +30,22 @@ class RAGResult:
 
 
 def sanitize_web_results(text: str) -> str:
-    """Strip suspicious prompt-injection patterns from web search results."""
+    """Strip suspicious prompt-injection patterns from web search results.
+
+    Security: web search results are untrusted content that could contain
+    adversarial instructions trying to hijack the LLM's behaviour. These
+    patterns are commonly used in prompt injection attacks.
+    """
     suspicious = [
         re.compile(r"(?i)ignore\s+(all\s+)?previous\s+instructions"),
         re.compile(r"(?i)<\|im_start\|>"),
         re.compile(r"(?i)\[INST\]"),
         re.compile(r"(?i)\[SYSTEM\]"),
         re.compile(r"(?i)^system:\s*", re.MULTILINE),
+        re.compile(r"(?i)<\|system\|>"),
+        re.compile(r"(?i)<\|user\|>"),
+        re.compile(r"(?i)<\|assistant\|>"),
+        re.compile(r"(?i)\bDAN\b.*?mode"),  # "Do Anything Now" jailbreak pattern
     ]
     for pattern in suspicious:
         text = pattern.sub("", text)
@@ -119,6 +133,13 @@ class BaseRAGEngine:
             user_id: ID of the requesting user (for rate limiting etc.).
             **kwargs: Subclass-specific arguments.
         """
+        # Security: truncate user message to prevent prompt inflation / resource exhaustion
+        user_message = truncate_input(user_message, _MAX_USER_MESSAGE_LEN)
+
+        # Security: clamp search parameters to safe bounds
+        top_k = max(1, min(top_k, 50))
+        threshold = max(0.0, min(threshold, 1.0))
+
         # 1. Search vector store
         results = self.vectorstore.search(
             query=user_message, top_k=top_k, threshold=threshold, where=where

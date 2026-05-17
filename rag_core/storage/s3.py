@@ -17,6 +17,9 @@ from rag_core.security import sanitize_s3_key, validate_path_under
 
 logger = logging.getLogger(__name__)
 
+# Security: maximum size (bytes) for text downloads to prevent memory exhaustion
+_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024  # 512 MB
+
 
 class S3Storage:
     """Manages files on an S3-compatible object store."""
@@ -44,13 +47,29 @@ class S3Storage:
     def bucket(self) -> str:
         return self._bucket
 
-    def upload_text(self, key: str, content: str, content_type: str = "text/plain") -> None:
-        """Upload text content to an S3 key."""
+    def upload_text(
+        self,
+        key: str,
+        content: str,
+        content_type: str = "text/plain",
+        max_bytes: int = _MAX_DOWNLOAD_BYTES,
+    ) -> None:
+        """Upload text content to an S3 key.
+
+        Security: enforces a maximum upload size to prevent runaway writes
+        (e.g. from accidentally exporting an unbounded dataset).
+        """
         key = sanitize_s3_key(key)
+        encoded = content.encode("utf-8")
+        if len(encoded) > max_bytes:
+            raise ValueError(
+                f"Upload to s3://{self._bucket}/{key} rejected: content is "
+                f"{len(encoded):,} bytes, exceeding the {max_bytes:,}-byte limit"
+            )
         self._client.put_object(
             Bucket=self._bucket,
             Key=key,
-            Body=content.encode("utf-8"),
+            Body=encoded,
             ContentType=content_type,
         )
         logger.debug("Uploaded text → s3://%s/%s", self._bucket, key)
@@ -59,12 +78,28 @@ class S3Storage:
         """Upload JSON data to an S3 key."""
         self.upload_text(key, json.dumps(data, ensure_ascii=False, indent=2), "application/json")
 
-    def download_text(self, key: str) -> str | None:
-        """Download text content from an S3 key. Returns None if not found."""
+    def download_text(self, key: str, max_bytes: int = _MAX_DOWNLOAD_BYTES) -> str | None:
+        """Download text content from an S3 key. Returns None if not found.
+
+        Security: enforces a maximum download size to prevent memory exhaustion
+        from unexpectedly large or maliciously crafted objects.
+        """
         key = sanitize_s3_key(key)
         try:
             resp = self._client.get_object(Bucket=self._bucket, Key=key)
-            return resp["Body"].read().decode("utf-8")
+            content_length = resp.get("ContentLength", 0)
+            if content_length and content_length > max_bytes:
+                raise ValueError(
+                    f"S3 object s3://{self._bucket}/{key} is {content_length:,} bytes, "
+                    f"exceeding the {max_bytes:,}-byte limit"
+                )
+            data = resp["Body"].read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(
+                    f"S3 object s3://{self._bucket}/{key} exceeded "
+                    f"the {max_bytes:,}-byte download limit"
+                )
+            return data.decode("utf-8")
         except ClientError as e:
             if e.response["Error"]["Code"] == "NoSuchKey":
                 return None
