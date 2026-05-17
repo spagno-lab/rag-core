@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import os
 import re
 import time
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
+from urllib.parse import urlparse
 
 # HMAC callback validity window (seconds)
 _HMAC_CALLBACK_TTL = 300  # 5 minutes
@@ -58,6 +60,51 @@ def validate_path_under(filepath: Path, base_dir: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def is_ssrf_safe_url(url: str) -> bool:
+    """Return True if *url* is safe to fetch (not an internal/private address).
+
+    Blocks:
+    - Non-HTTP(S) schemes (file://, ftp://, etc.)
+    - Loopback, private, link-local, multicast, reserved IP ranges
+    - Known internal hostnames and TLDs (.local, .internal, .lan, .localdomain)
+    """
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+
+    if parsed.scheme not in ("http", "https"):
+        return False
+
+    hostname = parsed.hostname
+    if not hostname:
+        return False
+
+    _BLOCKED_HOSTS = {"localhost", "::1", "0.0.0.0"}
+    if hostname.lower() in _BLOCKED_HOSTS:
+        return False
+
+    _BLOCKED_SUFFIXES = (".local", ".internal", ".lan", ".localdomain")
+    if any(hostname.lower().endswith(s) for s in _BLOCKED_SUFFIXES):
+        return False
+
+    try:
+        addr = ipaddress.ip_address(hostname)
+        if (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        ):
+            return False
+    except ValueError:
+        pass  # Hostname, not a bare IP — allow (DNS resolution happens at fetch time)
+
+    return True
 
 
 def sanitize_s3_key(key: str) -> str:

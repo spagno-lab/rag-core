@@ -20,9 +20,10 @@ class LlamaCppProvider(LLMProvider):
     No API key required for local deployments.
     """
 
-    def __init__(self, base_url: str = "http://localhost:8080", model: str = "default") -> None:
+    def __init__(self, base_url: str = "http://localhost:8080", model: str = "default", disable_thinking: bool = True) -> None:
         self._base_url = base_url.rstrip("/")
         self._model = model
+        self._disable_thinking = disable_thinking
 
     @property
     def name(self) -> str:
@@ -37,7 +38,12 @@ class LlamaCppProvider(LLMProvider):
         msgs = list(messages)
         if system:
             msgs = [{"role": "system", "content": system}] + msgs
-        return {"model": self._model, "messages": msgs, "stream": stream}
+        payload = {"model": self._model, "messages": msgs, "stream": stream}
+        # Disable thinking/reasoning for Qwen3 and similar models
+        # This prevents generation of hidden <think> tokens that waste time
+        if self._disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        return payload
 
     async def chat(
         self,

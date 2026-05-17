@@ -18,7 +18,8 @@ def create_client(provider: str, model: str, base_url: str | None = None) -> LLM
     """Instantiate a single LLM provider by name.
 
     Args:
-        provider: Provider type (``anthropic``, ``llama_cpp``, ``openai``).
+        provider: Provider type (``anthropic``, ``llama_cpp``, ``openai``,
+                  ``copilot``, ``lmstudio``, ``ollama``).
         model: Model identifier to use.
         base_url: Optional base URL for HTTP-based providers.
 
@@ -42,10 +43,31 @@ def create_client(provider: str, model: str, base_url: str | None = None) -> LLM
         from rag_core.llm.openai import OpenAIProvider
         return OpenAIProvider(model=model, base_url=base_url)
 
+    elif provider == "copilot":
+        from rag_core.llm.copilot import CopilotProvider
+        return CopilotProvider(
+            base_url=base_url or "https://api.githubcopilot.com",
+            model=model,
+        )
+
+    elif provider == "lmstudio":
+        from rag_core.llm.lmstudio import LMStudioProvider
+        return LMStudioProvider(
+            base_url=base_url or "http://localhost:1234",
+            model=model,
+        )
+
+    elif provider == "ollama":
+        from rag_core.llm.ollama import OllamaProvider
+        return OllamaProvider(
+            base_url=base_url or "http://localhost:11434",
+            model=model,
+        )
+
     else:
         raise ValueError(
             f"Unknown LLM provider: '{provider}'. "
-            f"Valid options: anthropic, llama_cpp, openai"
+            f"Valid options: anthropic, llama_cpp, openai, copilot, lmstudio, ollama"
         )
 
 

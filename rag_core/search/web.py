@@ -22,15 +22,20 @@ class WebSearchResult:
 class WebSearcher:
     """Search the web via a SearXNG instance."""
 
-    def __init__(self, searxng_url: str = "http://172.17.0.1:8080") -> None:
+    def __init__(
+        self,
+        searxng_url: str = "http://172.17.0.1:8080",
+        language: str = "en",
+    ) -> None:
         self.searxng_url = searxng_url.rstrip("/")
+        self.language = language
 
     async def search(self, query: str, max_results: int = 5) -> list[WebSearchResult]:
         """Query SearXNG and return parsed results."""
         params = {
             "q": query,
             "format": "json",
-            "language": "en",
+            "language": self.language,
         }
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:

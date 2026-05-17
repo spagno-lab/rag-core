@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from rag_core.storage.s3 import S3Storage
 
 import chromadb
 from chromadb.config import Settings as ChromaSettings
@@ -81,7 +86,7 @@ class VectorStore:
         self,
         query: str,
         top_k: int = 5,
-        threshold: float = 0.3,
+        threshold: float = 0.25,
         where: dict | None = None,
     ) -> list[SearchResult]:
         """Search for documents similar to *query*."""
@@ -109,6 +114,22 @@ class VectorStore:
             )
             if result.similarity >= threshold:
                 hits.append(result)
+
+        total_candidates = len(results["ids"][0])
+        if total_candidates > 0 and not hits:
+            best_sim = max(
+                (1.0 - results["distances"][0][i])
+                for i in range(total_candidates)
+            )
+            logger.info(
+                "All %d candidates below threshold %.2f (best similarity: %.3f)",
+                total_candidates, threshold, best_sim,
+            )
+        elif hits:
+            logger.debug(
+                "Search: %d/%d candidates passed threshold %.2f",
+                len(hits), total_candidates, threshold,
+            )
 
         return hits
 
@@ -153,3 +174,100 @@ class VectorStore:
                 "content_preview": (result["documents"][i] or "")[:200],
             })
         return docs
+
+    def export_to_json(self) -> str:
+        """Export the entire collection (including embeddings) as a compact JSON string.
+
+        Embeddings are serialised as plain Python lists so the result is
+        JSON-serialisable regardless of the underlying numpy array type.
+        """
+        count = self._collection.count()
+        if count == 0:
+            return json.dumps({"ids": [], "embeddings": [], "documents": [], "metadatas": []})
+
+        all_ids: list[str] = []
+        all_embeddings: list = []
+        all_documents: list[str] = []
+        all_metadatas: list[dict] = []
+        page_size = 500
+        offset = 0
+
+        while offset < count:
+            data = self._collection.get(
+                include=["embeddings", "documents", "metadatas"],
+                limit=page_size,
+                offset=offset,
+            )
+            if not data["ids"]:
+                break
+            all_ids.extend(data["ids"])
+            embs = data["embeddings"]
+            try:
+                import numpy as np
+                if isinstance(embs, np.ndarray):
+                    embs = embs.tolist()
+                elif embs and hasattr(embs[0], "tolist"):
+                    embs = [e.tolist() for e in embs]
+            except (ImportError, TypeError, IndexError):
+                pass
+            all_embeddings.extend(embs)
+            all_documents.extend(data["documents"])
+            all_metadatas.extend(data["metadatas"])
+            offset += len(data["ids"])
+
+        payload = {
+            "ids": all_ids,
+            "embeddings": all_embeddings,
+            "documents": all_documents,
+            "metadatas": all_metadatas,
+        }
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    def import_from_json(self, json_str: str) -> int:
+        """Restore collection data from a JSON string produced by :meth:`export_to_json`.
+
+        Returns the number of documents imported. Existing documents with
+        the same IDs are overwritten (upsert semantics).
+        """
+        data = json.loads(json_str)
+        ids = data.get("ids", [])
+        if not ids:
+            return 0
+        batch_size = 100
+        for i in range(0, len(ids), batch_size):
+            end = min(i + batch_size, len(ids))
+            self._collection.upsert(
+                ids=ids[i:end],
+                embeddings=data["embeddings"][i:end],
+                documents=data["documents"][i:end],
+                metadatas=data["metadatas"][i:end],
+            )
+        logger.info("Imported %d documents into collection '%s'", len(ids), self._collection.name)
+        return len(ids)
+
+    def backup_to_s3(self, s3_storage: "S3Storage", s3_key: str = "chroma/vectorstore.json") -> int:
+        """Export the collection and upload it to S3.
+
+        Returns the number of documents backed up (0 if the collection is empty).
+        """
+        count = self._collection.count()
+        if count == 0:
+            logger.debug("VectorStore backup skipped — collection is empty")
+            return 0
+        payload = self.export_to_json()
+        s3_storage.upload_text(s3_key, payload, content_type="application/json")
+        logger.info("VectorStore backed up %d chunks to S3 key '%s'", count, s3_key)
+        return count
+
+    def restore_from_s3(self, s3_storage: "S3Storage", s3_key: str = "chroma/vectorstore.json") -> int:
+        """Download a collection backup from S3 and import it.
+
+        Returns the number of documents restored (0 if no backup exists).
+        """
+        text = s3_storage.download_text(s3_key)
+        if not text:
+            logger.info("No ChromaDB backup found at S3 key '%s'", s3_key)
+            return 0
+        count = self.import_from_json(text)
+        logger.info("VectorStore restored %d chunks from S3 key '%s'", count, s3_key)
+        return count

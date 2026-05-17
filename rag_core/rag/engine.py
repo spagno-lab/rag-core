@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 from rag_core.llm.base import LLMProvider
 from rag_core.rag.vectorstore import VectorStore
@@ -20,6 +21,7 @@ class RAGResult:
     sources: list[dict] = field(default_factory=list)
     confidence: float = 0.0
     used_web_search: bool = False
+    extra: dict = field(default_factory=dict)
 
 
 def sanitize_web_results(text: str) -> str:
@@ -34,6 +36,14 @@ def sanitize_web_results(text: str) -> str:
     for pattern in suspicious:
         text = pattern.sub("", text)
     return text
+
+
+@dataclass
+class ChatMessage:
+    """A single chat message in a conversation."""
+
+    role: str
+    content: str
 
 
 class BaseRAGEngine:
@@ -69,14 +79,46 @@ class BaseRAGEngine:
             parts.append(f"{header}\n{doc['content']}")
         return "\n\n---\n\n".join(parts)
 
+    def build_history_messages(
+        self, history: list[ChatMessage | dict] | None
+    ) -> list[dict[str, str]]:
+        """Convert history into a list of message dicts for the LLM.
+
+        Accepts both :class:`ChatMessage` objects and plain dicts.
+        Keeps the last 10 messages to avoid excessive context.
+        """
+        if not history:
+            return []
+        messages: list[dict[str, str]] = []
+        for msg in history[-10:]:
+            if isinstance(msg, dict):
+                messages.append({"role": msg["role"], "content": msg["content"]})
+            else:
+                messages.append({"role": msg.role, "content": msg.content})
+        return messages
+
     async def query(
         self,
         user_message: str,
+        *,
+        history: list[ChatMessage | dict] | None = None,
         top_k: int = 5,
         threshold: float = 0.3,
         where: dict | None = None,
+        user_id: int = 0,
+        **kwargs: Any,
     ) -> RAGResult:
-        """Run the full RAG pipeline for a user message."""
+        """Run the full RAG pipeline for a user message.
+
+        Args:
+            user_message: The user's question.
+            history: Optional conversation history for context.
+            top_k: Number of documents to retrieve.
+            threshold: Minimum similarity threshold.
+            where: Optional metadata filter for vector search.
+            user_id: ID of the requesting user (for rate limiting etc.).
+            **kwargs: Subclass-specific arguments.
+        """
         # 1. Search vector store
         results = self.vectorstore.search(
             query=user_message, top_k=top_k, threshold=threshold, where=where
@@ -99,9 +141,10 @@ class BaseRAGEngine:
             sum(r.similarity for r in results) / len(results) if results else 0.0
         )
 
-        # 4. Build prompt
+        # 4. Build prompt with history
         system = self.build_system_prompt() + "\n\n" + context
-        messages = [{"role": "user", "content": user_message}]
+        messages = self.build_history_messages(history)
+        messages.append({"role": "user", "content": user_message})
 
         # 5. Generate answer
         answer = await self.llm.chat(messages=messages, system=system)
