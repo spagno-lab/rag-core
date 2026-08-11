@@ -4,6 +4,9 @@
 
 `rag-core` is a production-ready Python library that provides the building blocks for Retrieval-Augmented Generation (RAG) pipelines. It is extracted from [it-helper](https://github.com/spagno-lab/it-helper) and [doc-hub](https://github.com/spagno-lab/doc-hub) for reuse across projects, with a focus on **security**, **testability**, and **extensibility**.
 
+Dependency updates inherit the shared `spagno-lab/renovate-config` policy;
+project-specific exceptions remain in `renovate.json`.
+
 ---
 
 ## Features
